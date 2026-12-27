@@ -178,6 +178,27 @@ unsafe impl<T, U: InvariantAsMut<[T]>> Sync for AtomicRingBuffer<T, U> {}
 /// An `usize` value with only the MSB set.
 const LOCK_BIT: usize = (core::usize::MAX - 1) / 2 + 1;
 
+#[inline]
+fn wrap_index(pos: usize, capacity: usize) -> usize {
+    if pos >= capacity { pos - capacity } else { pos }
+}
+
+#[inline]
+fn enqueue_slot_and_full_reader(writer: usize, capacity: usize) -> (usize, usize) {
+    if writer >= capacity {
+        let wrapped = writer - capacity;
+        (wrapped, wrapped)
+    } else {
+        (writer, writer + capacity)
+    }
+}
+
+#[inline]
+fn advance_pos(pos: usize, capacity: usize) -> usize {
+    let next = pos + 1;
+    if next == capacity * 2 { 0 } else { next }
+}
+
 impl<T, U: InvariantAsMut<[T]>> AtomicRingBuffer<T, U> {
     #[cfg(not(feature = "const_fn"))]
     /// Create a ring buffer.
@@ -207,44 +228,48 @@ impl<T, U: InvariantAsMut<[T]>> AtomicRingBuffer<T, U> {
     /// or `Err(Error::Locked)` if another enqueue operation is in progress.
     #[inline]
     pub fn enqueue<F: FnOnce(&mut T) -> R, R>(&self, f: F) -> Result<R, Error> {
-        let storage  = unsafe { (*self.storage.get()).as_ref() };
-        let capacity = storage.len();
-
+        let mut writer = self.writer.load(Ordering::Relaxed);
         loop {
-            let writer = self.writer.load(Ordering::SeqCst);
             // If the writer pointer changes after this point, we'll detect it when doing CAS.
-
             if writer & LOCK_BIT != 0 {
                 // Someone is already enqueueing an element.
                 return Err(Error::Locked)
             }
 
-            if self.writer.compare_and_swap(writer, writer | LOCK_BIT,
-                                            Ordering::SeqCst) != writer {
-                // Someone else has enqueued an element, start over.
-                continue
+            match self.writer.compare_exchange_weak(writer, writer | LOCK_BIT,
+                                                    Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => {
+                    // Someone else has enqueued an element, start over.
+                    writer = actual;
+                }
             }
-
-            let reader = self.reader.load(Ordering::SeqCst);
-            // If the reader pointer advances after this point, we may (wrongly) determine
-            // that the queue is full, when it is not. This is conservative and fine.
-
-            if (writer + capacity) % (2 * capacity) == (reader & !LOCK_BIT) {
-                // The queue is full.
-                self.writer.store(writer, Ordering::SeqCst);
-                return Err(Error::Exhausted)
-            }
-
-            // At this point, we have exclusive access over storage[writer].
-            let ptr = unsafe { storage.as_ptr().offset((writer % capacity) as isize) };
-            let result = f(unsafe { &mut *(ptr as *mut T) });
-
-            // Advance the write index, and release the lock, in the same operation.
-            let next_writer = (writer + 1) % (capacity * 2);
-            self.writer.store(next_writer, Ordering::SeqCst);
-
-            return Ok(result)
         }
+
+        let storage  = unsafe { (*self.storage.get()).as_ref() };
+        let capacity = storage.len();
+
+        let reader = self.reader.load(Ordering::Acquire);
+        // If the reader pointer advances after this point, we may (wrongly) determine
+        // that the queue is full, when it is not. This is conservative and fine.
+
+        let (index, full_reader) = enqueue_slot_and_full_reader(writer, capacity);
+        if full_reader == (reader & !LOCK_BIT) {
+            // The queue is full. Release the lock with Release ordering to preserve the
+            // happens-before chain from prior enqueues to future dequeues.
+            self.writer.store(writer, Ordering::Release);
+            return Err(Error::Exhausted)
+        }
+
+        // At this point, we have exclusive access over storage[writer].
+        let ptr = unsafe { storage.as_ptr().offset(index as isize) };
+        let result = f(unsafe { &mut *(ptr as *mut T) });
+
+        // Advance the write index, and release the lock, in the same operation.
+        let next_writer = advance_pos(writer, capacity);
+        self.writer.store(next_writer, Ordering::Release);
+
+        Ok(result)
     }
 
     /// Dequeue an element.
@@ -253,43 +278,48 @@ impl<T, U: InvariantAsMut<[T]>> AtomicRingBuffer<T, U> {
     /// or `Err(Error::Locked)` if another dequeue operation is in progress.
     #[inline]
     pub fn dequeue<F: FnOnce(&mut T) -> R, R>(&self, f: F) -> Result<R, Error> {
-        let storage  = unsafe { (*self.storage.get()).as_ref() };
-        let capacity = storage.len();
-
+        let mut reader = self.reader.load(Ordering::Relaxed);
         loop {
-            let reader = self.reader.load(Ordering::SeqCst);
             // If the reader pointer changes after this point, we'll detect it when doing CAS.
-
             if reader & LOCK_BIT != 0 {
                 // Someone is already dequeueing an element.
                 return Err(Error::Locked)
             }
 
-            if self.reader.compare_and_swap(reader, reader | LOCK_BIT,
-                                            Ordering::SeqCst) != reader {
-                // Someone else has enqueued an element, start over.
-                continue
+            match self.reader.compare_exchange_weak(reader, reader | LOCK_BIT,
+                                                    Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => {
+                    // Someone else has dequeued an element, start over.
+                    reader = actual;
+                }
             }
-
-            let writer = self.writer.load(Ordering::SeqCst);
-            // If the writer pointer advances after this point, we may (wrongly) determine
-            // that the queue is empty, when it is not. This is conservative and fine.
-
-            if reader == (writer & !LOCK_BIT) {
-                // The ring buffer is empty.
-                self.reader.store(reader, Ordering::SeqCst);
-                return Err(Error::Exhausted)
-            }
-
-            // At this point, we have exclusive access over storage[reader].
-            let ptr = unsafe { storage.as_ptr().offset((reader % capacity) as isize) };
-            let result = f(unsafe { &mut *(ptr as *mut T) });
-
-            // Advance the read index, and release the lock, in the same operation.
-            self.reader.store((reader + 1) % (capacity * 2), Ordering::SeqCst);
-
-            return Ok(result)
         }
+
+        let writer = self.writer.load(Ordering::Acquire);
+        // If the writer pointer advances after this point, we may (wrongly) determine
+        // that the queue is empty, when it is not. This is conservative and fine.
+
+        if reader == (writer & !LOCK_BIT) {
+            // The ring buffer is empty. Release the lock with Release ordering to preserve
+            // the happens-before chain from prior dequeues to future enqueues.
+            self.reader.store(reader, Ordering::Release);
+            return Err(Error::Exhausted)
+        }
+
+        let storage  = unsafe { (*self.storage.get()).as_ref() };
+        let capacity = storage.len();
+
+        // At this point, we have exclusive access over storage[reader].
+        let index = wrap_index(reader, capacity);
+        let ptr = unsafe { storage.as_ptr().offset(index as isize) };
+        let result = f(unsafe { &mut *(ptr as *mut T) });
+
+        // Advance the read index, and release the lock, in the same operation.
+        let next_reader = advance_pos(reader, capacity);
+        self.reader.store(next_reader, Ordering::Release);
+
+        Ok(result)
     }
 
     /// Enqueue an element.
@@ -301,7 +331,7 @@ impl<T, U: InvariantAsMut<[T]>> AtomicRingBuffer<T, U> {
         loop {
             match self.enqueue(&mut f) {
                 Ok(result) => return Ok(result),
-                Err(Error::Locked) => continue,
+                Err(Error::Locked) => core::hint::spin_loop(),
                 Err(Error::Exhausted) => return Err(())
             }
         }
@@ -316,7 +346,7 @@ impl<T, U: InvariantAsMut<[T]>> AtomicRingBuffer<T, U> {
         loop {
             match self.dequeue(&mut f) {
                 Ok(result) => return Ok(result),
-                Err(Error::Locked) => continue,
+                Err(Error::Locked) => core::hint::spin_loop(),
                 Err(Error::Exhausted) => return Err(())
             }
         }
@@ -479,5 +509,200 @@ mod test {
         for counter in 0..(COUNT_TO - 1) {
             assert_eq!(results[counter], counter + 1);
         }
+    }
+
+    #[test]
+    fn test_wraparound_helpers_parity() {
+        let capacities = [1usize, 2, 3, 4, 5, 7, 10, 15, 16, 17, 31, 64, 100, 1000, 1024];
+        for &cap in &capacities {
+            let two_cap = cap * 2;
+            for pos in 0..two_cap {
+                let (index, full_reader) = enqueue_slot_and_full_reader(pos, cap);
+                assert_eq!(index, pos % cap);
+                assert_eq!(full_reader, (pos + cap) % two_cap);
+                assert_eq!(wrap_index(pos, cap), pos % cap);
+                assert_eq!(advance_pos(pos, cap), (pos + 1) % two_cap);
+            }
+        }
+    }
+
+    #[test]
+    fn test_zero_capacity() {
+        let queue = AtomicRingBuffer::new([0u8; 0]);
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+        assert_eq!(queue.enqueue(|x| *x = 1), Err(Error::Exhausted));
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+        assert_eq!(queue.enqueue_spin(|x| *x = 1), Err(()));
+        assert_eq!(queue.dequeue_spin(|x| *x), Err(()));
+    }
+
+    #[test]
+    fn test_wraparound_capacity_one() {
+        let queue = AtomicRingBuffer::new([0usize; 1]);
+        for i in 0..100 {
+            assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+            assert_eq!(queue.enqueue(|x| *x = i), Ok(()));
+            assert_eq!(queue.enqueue(|x| *x = i + 1), Err(Error::Exhausted));
+            assert_eq!(queue.dequeue(|x| *x), Ok(i));
+        }
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+    }
+
+    #[test]
+    fn test_locking_exhausted_releases_lock() {
+        let queue = AtomicRingBuffer::new([0u8; 2]);
+        // Exhausted dequeue must release the reader lock.
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+        assert_eq!(queue.dequeue_spin(|x| *x), Err(()));
+
+        // Fill queue and verify exhausted enqueue releases the writer lock.
+        assert_eq!(queue.enqueue(|x| *x = 10), Ok(()));
+        assert_eq!(queue.enqueue(|x| *x = 20), Ok(()));
+        assert_eq!(queue.enqueue(|x| *x = 30), Err(Error::Exhausted));
+        assert_eq!(queue.enqueue_spin(|x| *x = 30), Err(()));
+
+        // Subsequent dequeue and enqueue succeed normally.
+        assert_eq!(queue.dequeue(|x| *x), Ok(10));
+        assert_eq!(queue.enqueue(|x| *x = 30), Ok(()));
+        assert_eq!(queue.dequeue(|x| *x), Ok(20));
+        assert_eq!(queue.dequeue(|x| *x), Ok(30));
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+    }
+
+    #[test]
+    fn test_wraparound_parity_against_vecdeque() {
+        use std::collections::VecDeque;
+
+        let capacities = [1usize, 2, 3, 4, 5, 7, 10, 15, 16, 17, 31, 64, 100, 127, 128];
+        for &cap in &capacities {
+            let mut backing = vec![0usize; cap];
+            let queue = AtomicRingBuffer::new(&mut backing[..]);
+            let mut oracle = VecDeque::with_capacity(cap);
+            let mut seq = 1usize;
+
+            // Exercise many full/partial cycles across both [0, cap) and [cap, 2*cap)
+            // halves and across the 2*cap -> 0 wraparound boundary.
+            for step in 0..(cap * 6 + 17) {
+                let enq_count = (step % (cap + 2)) + 1;
+                for _ in 0..enq_count {
+                    let expected_full = oracle.len() == cap;
+                    let val = seq;
+                    match queue.enqueue(|x| *x = val) {
+                        Ok(()) => {
+                            assert!(!expected_full, "cap={} step={}", cap, step);
+                            oracle.push_back(val);
+                            seq += 1;
+                        }
+                        Err(Error::Exhausted) => {
+                            assert!(expected_full, "cap={} step={}", cap, step);
+                        }
+                        Err(Error::Locked) => panic!("unexpected Locked in single-threaded test"),
+                    }
+                }
+
+                let deq_count = ((step * 3 + 1) % (cap + 2)) + 1;
+                for _ in 0..deq_count {
+                    let expected = oracle.pop_front();
+                    match queue.dequeue(|x| *x) {
+                        Ok(v) => assert_eq!(Some(v), expected, "cap={} step={}", cap, step),
+                        Err(Error::Exhausted) => {
+                            assert_eq!(None, expected, "cap={} step={}", cap, step);
+                        }
+                        Err(Error::Locked) => panic!("unexpected Locked in single-threaded test"),
+                    }
+                }
+            }
+
+            // Drain remaining items and verify exact FIFO match.
+            while let Some(expected) = oracle.pop_front() {
+                assert_eq!(queue.dequeue(|x| *x), Ok(expected));
+            }
+            assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+        }
+    }
+
+    #[test]
+    fn test_stress_spsc_non_pow2() {
+        const TOTAL: usize = 500_000;
+        let queue = Arc::new(AtomicRingBuffer::new([0usize; 7]));
+        let prod_q = queue.clone();
+
+        let producer = thread::spawn(move || {
+            for i in 1..(TOTAL + 1) {
+                loop {
+                    match prod_q.enqueue(|x| *x = i) {
+                        Ok(()) => break,
+                        Err(Error::Exhausted) => continue,
+                        Err(Error::Locked) => panic!("SPSC producer observed Locked"),
+                    }
+                }
+            }
+        });
+
+        for expected in 1..(TOTAL + 1) {
+            let got = loop {
+                match queue.dequeue(|x| *x) {
+                    Ok(v) => break v,
+                    Err(Error::Exhausted) => continue,
+                    Err(Error::Locked) => panic!("SPSC consumer observed Locked"),
+                }
+            };
+            assert_eq!(got, expected);
+        }
+
+        producer.join().unwrap();
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
+    }
+
+    #[test]
+    fn test_stress_mpmc() {
+        const PRODUCERS: usize = 4;
+        const CONSUMERS: usize = 4;
+        const PER_PRODUCER: usize = 100_000;
+        const TOTAL: usize = PRODUCERS * PER_PRODUCER;
+
+        // Non-power-of-two capacity exercises wraparound under heavy MPMC contention.
+        let queue = Arc::new(AtomicRingBuffer::new([0usize; 13]));
+        let mut prod_handles = Vec::new();
+        for p in 0..PRODUCERS {
+            let q = queue.clone();
+            prod_handles.push(thread::spawn(move || {
+                let base = p * PER_PRODUCER;
+                for i in 0..PER_PRODUCER {
+                    let token = base + i + 1;
+                    while q.enqueue_spin(|x| *x = token).is_err() {}
+                }
+            }));
+        }
+
+        let mut cons_handles = Vec::new();
+        for _ in 0..CONSUMERS {
+            let q = queue.clone();
+            cons_handles.push(thread::spawn(move || {
+                let mut seen = Vec::with_capacity(PER_PRODUCER);
+                while seen.len() < PER_PRODUCER {
+                    if let Ok(token) = q.dequeue_spin(|x| *x) {
+                        seen.push(token);
+                    }
+                }
+                seen
+            }));
+        }
+
+        for h in prod_handles {
+            h.join().unwrap();
+        }
+
+        let mut all = Vec::with_capacity(TOTAL);
+        for h in cons_handles {
+            all.extend(h.join().unwrap());
+        }
+
+        assert_eq!(all.len(), TOTAL);
+        all.sort();
+        for (idx, &token) in all.iter().enumerate() {
+            assert_eq!(token, idx + 1);
+        }
+        assert_eq!(queue.dequeue(|x| *x), Err(Error::Exhausted));
     }
 }
